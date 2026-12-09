@@ -111,7 +111,8 @@ def main():
         sys.exit("build minicc first: make")
 
     suites = [
-        ("run", diff_test, sorted((ROOT / "tests" / "programs").glob("*.mc")) + sorted((ROOT / "examples").glob("*.mc"))),
+        ("run", diff_test, sorted((ROOT / "tests" / "programs").glob("*.mc")) + sorted((ROOT / "examples").glob("*.mc"))
+         + sorted((ROOT / "benchmarks").glob("*.mc"))),
         ("error", error_test, sorted((ROOT / "tests" / "errors").glob("*.mc"))),
     ]
     passed = failed = 0

@@ -22,5 +22,11 @@ int main() {
     int i = 5;
     show(i++); show(i); show(++i); show(i--); show(--i);
     print_char('\n');
+    // signed division / remainder by powers of two (strength-reduced at -O1)
+    int m = -37;
+    show(m / 2); show(m % 2); show(m / 8); show(m % 8); show(m / 1024); show(m % 1024);
+    show(37 / 4 + a / 4); show(a % 16); show(b / 4); show(b % 4); show(big / 65536); show((-big - 1) / 2);
+    show((-big - 1) % 1024); show((-big - 1) / 1073741824);
+    print_char('\n');
     return 0;
 }

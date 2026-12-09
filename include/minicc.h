@@ -67,6 +67,8 @@ struct Var {
     int offset;      /* locals: offset from frame pointer (negative) */
     long init_value; /* globals: constant initializer (after folding) */
     struct Node *init_expr; /* globals: initializer as parsed */
+    int reg;          /* 1..11: lives in callee-saved register s<reg>; 0: lives in memory */
+    int weight;       /* register allocator: loop-weighted use count */
     SrcLoc loc;
 };
 
@@ -134,6 +136,7 @@ struct Function {
     Node *body;
     SrcLoc loc;
     int frame_size;
+    int nsaved;      /* callee-saved registers s1..s<nsaved> used by this function */
     bool is_builtin;
     Function *next;
 };
@@ -158,5 +161,6 @@ int fold_constants(Program *prog); /* returns number of folds performed */
    no leaf-operand registers, no compare-and-branch fusion). */
 void codegen(Program *prog, FILE *out, bool optimize);
 void dump_ast(Program *prog, FILE *out);
+void alloc_registers(Function *fn); /* assigns Var.reg, sets Function.nsaved */
 
 #endif

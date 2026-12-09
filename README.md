@@ -9,9 +9,9 @@ loops and the full set of C integer operators, into **RISC-V RV64IM assembly**. 
 are assembled with the GNU toolchain, linked with a small hand-written runtime (no libc)
 and run on Linux/RISC-V, or under QEMU on any x86 machine.
 
-It is about 2,300 lines of C11 with no dependencies: a hand-written lexer, a recursive-descent
-parser, a semantic analyser with clang-style diagnostics, an AST optimiser and a code
-generator. Correctness is checked by **differential testing against GCC** and a
+It is about 2,500 lines of C11 with no dependencies: a hand-written lexer, a recursive-descent
+parser, a semantic analyser with clang-style diagnostics, an AST optimiser, a register
+allocator and a code generator. Correctness is checked by **differential testing against GCC** and a
 **Csmith-style random program fuzzer**.
 
 ```
@@ -40,11 +40,16 @@ void place(int n, int row, int cols,           3 queens: 0
 - **Real RISC-V output.** It follows the LP64 calling convention (arguments in `a0`–`a7`,
   16-byte stack alignment at calls, `s0` frame pointer). It uses `*W` instructions for
   exact 32-bit `int` semantics and handles frames larger than 12-bit immediates.
-- **Optimisations you can measure.** `-O1` folds constants and simplifies algebra (`x*1`,
-  `x+0`, `0 && …`). It removes dead branches, turns `x * 2^k` into a shift, uses
-  immediate-form instructions, and loads leaf operands straight into registers instead of
-  going through the stack. Comparisons fuse into compare-and-branch (`bge a1, a0, .L3`).
-  Together these cut the generated code by **14–40 %** (table below).
+- **Register allocation.** Scalar locals, parameters and array pointers are ranked by a
+  loop-weighted use count. The 11 heaviest live in the callee-saved registers `s1`–`s11`, so
+  they survive calls without spilling, and the prologue saves only the registers it uses.
+- **Optimisations you can measure.** `-O1` folds constants, simplifies algebra (`x*1`,
+  `x+0`, `0 && …`) and removes dead branches. It strength-reduces `x * 2^k`, `x / 2^k` and
+  `x % 2^k` (with correct rounding for negative numbers), and uses immediate-form
+  instructions. It fuses comparisons into compare-and-branch (`bge s3, s5, .L5`) and writes
+  results straight into their destination register. Compared with `-O0`, the generated
+  code is **33–52 % smaller** and runs **1.1–3.8× faster**. On most benchmarks it is as fast
+  as or faster than **GCC -O0** (tables below).
 - **Good diagnostics.** Every error shows file:line:col with the source line and a caret.
   There are 28 negative tests, one per diagnostic.
 - **Tested hard.** There are four layers of tests, described below. All of them run in CI
@@ -58,7 +63,8 @@ flowchart LR
     B --> C[parser.c<br/>recursive descent → AST]
     C --> D[sema.c<br/>scopes, types,<br/>frame layout]
     D --> E[fold.c<br/>constant folding,<br/>dead branches]
-    E --> F[codegen.c<br/>RV64IM assembly]
+    E --> R[regalloc.c<br/>locals → s1..s11]
+    R --> F[codegen.c<br/>RV64IM assembly]
     F --> G[riscv64 as/ld<br/>+ runtime.S]
     G --> H[ELF binary<br/>runs in QEMU / on RISC-V]
 ```
@@ -69,62 +75,89 @@ flowchart LR
 | [`src/parser.c`](src/parser.c) | Recursive-descent parser for the full grammar (in the file header), 13 precedence levels |
 | [`src/sema.c`](src/sema.c) | Lexical scopes and shadowing, type checking (int / array / void), call checking, stack-slot allocation |
 | [`src/fold.c`](src/fold.c) | Constant folding with RV64 semantics, algebraic identities, dead-branch elimination |
-| [`src/codegen.c`](src/codegen.c) | Code generation, register-light expression evaluation, branch fusion, prologue/epilogue |
+| [`src/regalloc.c`](src/regalloc.c) | Loop-weighted priority register allocation onto `s1`–`s11`, stack-frame re-packing |
+| [`src/codegen.c`](src/codegen.c) | Code generation: register operands, destination-driven evaluation, branch fusion, strength reduction, prologue/epilogue |
 | [`runtime/runtime.S`](runtime/runtime.S) | `_start`, buffered `print_int` / `print_char` / `print_str` via Linux syscalls, no libc |
 | [`docs/LANGUAGE.md`](docs/LANGUAGE.md) | Language reference |
 
 ### Code generation strategy
 
-Expression results live in `a0`. Ints are 32-bit but kept **sign-extended in 64-bit
-registers**. That means `addw`/`mulw`/`divw`/`sllw` give exactly C's `int` behaviour, while
-`slt` and branches can compare whole registers. Intermediate values spill to the machine
-stack only when needed. A leaf operand (a constant or scalar variable) goes straight into
-`a1`, and a small constant becomes an immediate. `minicc` tracks stack depth so `sp` stays
-16-byte aligned at every call, as the psABI requires.
+MiniC has no address-of operator, so a scalar variable can never be aliased. That makes
+every scalar local or parameter a safe candidate for a register. `regalloc.c` counts each
+variable's uses, weighting a use inside *k* nested loops by 8^k. It then gives the
+callee-saved registers `s1`–`s11` to the heaviest variables. Because these registers
+survive calls, no save/restore code is needed around call sites. Variables that don't get
+a register, arrays and globals stay in memory, and the stack frame is re-packed so
+register variables take no stack space.
+
+Ints are 32-bit but kept **sign-extended in 64-bit registers**. That means
+`addw`/`mulw`/`divw`/`sllw` give exactly C's `int` behaviour, while `slt` and branches can
+compare whole registers. Expressions are evaluated with operands taken straight from their
+home registers. Results go directly into their destination (`t = a + b` becomes one
+`addw s4, s2, s1`), and temporaries touch the stack only when both sides of an operator
+are complex. `minicc` tracks stack depth so `sp` stays 16-byte aligned at every call, as
+the psABI requires.
 
 ```c
-int fib(int n) {                           f_fib:  ...
-    if (n < 2) return n;                       lw   a0, -24(s0)
-    return fib(n - 1) + fib(n - 2);            mv   a1, a0
-}                                              li   a0, 2
-                                               bge  a1, a0, .L1        # fused compare-and-branch
-                                               lw   a0, -24(s0)
-                                               j    .L.return.fib
-                                           .L1:
-                                               lw   a0, -24(s0)
-                                               addiw a0, a0, -1        # immediate form
-                                               call f_fib
-                                               ...
+int fib_iter(int n) {                  f_fib_iter:                  # n=s5, a=s2, b=s1, i=s3, t=s4
+    int a = 0, b = 1;                      ...                       (prologue: save s1-s5)
+    for (int i = 0; i < n; i++) {          li    s2, 0
+        int t = a + b;                     li    s1, 1
+        a = b;                             li    s3, 0
+        b = t;                         .L3: bge   s3, s5, .L5          # fused compare-and-branch
+    }                                      addw  s4, s2, s1             # result written to its home
+    return a;                              mv    s2, s1
+}                                          mv    s1, s4
+                                           addiw s3, s3, 1              # i++ in place
+                                           j     .L3
+                                       .L5: mv    a0, s2
 ```
+
+Each iteration runs 6 instructions with no memory traffic. At `-O0` the same loop runs
+39 instructions, 19 of them loads or stores.
 
 ## Optimisation results
 
-Static instruction counts for the bundled examples (`python3 scripts/codesize.py`). The
-`-O0` column is the naive stack-machine code generator; `-O1` is the default. GCC at `-O0`
-on the same source is shown for reference.
+**Code size.** Static instruction counts for the bundled examples
+(`python3 scripts/codesize.py`). `-O0` is the naive stack-machine code generator; `-O1` is
+the default. GCC at `-O0` on the same source is shown for reference.
 
 | program | minicc -O0 | minicc -O1 | reduction | gcc -O0 |
 |---|---:|---:|---:|---:|
-| collatz.mc | 147 | 88 | 40% | 90 |
-| fib.mc | 155 | 110 | 29% | 109 |
-| hanoi.mc | 210 | 180 | 14% | 117 |
-| hello.mc | 38 | 25 | 34% | 23 |
-| matmul.mc | 353 | 248 | 30% | 217 |
-| nqueens.mc | 215 | 160 | 26% | 130 |
-| quicksort.mc | 430 | 338 | 21% | 297 |
-| sieve.mc | 125 | 95 | 24% | 87 |
+| collatz.mc | 143 | 77 | 46% | 90 |
+| fib.mc | 149 | 93 | 38% | 109 |
+| hanoi.mc | 208 | 109 | 48% | 117 |
+| hello.mc | 36 | 24 | 33% | 23 |
+| matmul.mc | 344 | 164 | 52% | 217 |
+| nqueens.mc | 213 | 115 | 46% | 130 |
+| quicksort.mc | 413 | 247 | 40% | 297 |
+| sieve.mc | 120 | 68 | 43% | 87 |
 
-At `-O1`, minicc's output is roughly the size of GCC's unoptimised output. The rest of the
-gap is mostly argument passing through the stack, which a register allocator would fix
-(see the roadmap).
+**Run time.** These are the programs in [`benchmarks/`](benchmarks), run under
+`qemu-riscv64` (`python3 scripts/bench.py`). Each figure is the best of 3 runs, and the
+speed-up is relative to minicc `-O0`. User-mode QEMU timing roughly tracks the number of
+executed instructions, but expect ±15 % noise between runs.
+
+| program | minicc -O0 | minicc -O1 | gcc -O0 | gcc -O2 |
+|---|---:|---:|---:|---:|
+| collatz.mc | 1248 ms (1.0x) | 472 ms (2.6x) | 526 ms (2.4x) | 496 ms (2.5x) |
+| fib.mc | 94 ms (1.0x) | 87 ms (1.1x) | 95 ms (1.0x) | 26 ms (3.6x) |
+| matmul.mc | 389 ms (1.0x) | 102 ms (3.8x) | 152 ms (2.6x) | 46 ms (8.4x) |
+| nqueens.mc | 37 ms (1.0x) | 21 ms (1.7x) | 36 ms (1.0x) | 25 ms (1.5x) |
+| sieve.mc | 497 ms (1.0x) | 331 ms (1.5x) | 310 ms (1.6x) | 180 ms (2.8x) |
+
+minicc `-O1` matches or beats GCC `-O0` everywhere except `sieve` (about the same, within
+noise). GCC `-O2` stays ahead on call-heavy and array-heavy code. Its main advantages are
+inlining (`fib`), loop-invariant code motion and strength-reducing array indexing
+(`matmul`): obvious next steps for this compiler.
 
 ## Testing
 
 | Layer | What it checks |
 |---|---|
-| **Differential tests** ([`tests/run_tests.py`](tests/run_tests.py)) | Every program in `tests/programs/` and `examples/` is compiled by minicc (run under `qemu-riscv64`) **and** by the host C compiler. stdout and exit status must match exactly, at both `-O0` and `-O1`. |
+| **Differential tests** ([`tests/run_tests.py`](tests/run_tests.py)) | Every program in `tests/programs/`, `examples/` and `benchmarks/` is compiled by minicc (run under `qemu-riscv64`) **and** by the host C compiler. stdout and exit status must match exactly, at both `-O0` and `-O1`. |
 | **Diagnostic tests** ([`tests/errors/`](tests/errors)) | 28 invalid programs, each with an `// expect-error:` header. The compiler must reject each one cleanly with that message. |
-| **Differential fuzzing** ([`tests/fuzz.py`](tests/fuzz.py)) | Csmith-style generator of random, UB-free programs: nested loops, `break`/`continue`, arrays, helper functions, every operator, wrap-around arithmetic. Compared against GCC at both optimisation levels. 1,700+ programs pass locally, and 500 new ones run in CI on every push. |
+| **Differential fuzzing** ([`tests/fuzz.py`](tests/fuzz.py)) | Csmith-style generator of random, UB-free programs: nested loops, `break`/`continue`, arrays, helper functions, every operator, wrap-around arithmetic, and more live variables than there are registers. Compared against GCC at both optimisation levels. 8,000+ programs pass locally, and 500 new ones run in CI on every push. |
 | **Sanitizers** (`make sanitize`) | The compiler itself is built with AddressSanitizer + UBSan and runs the whole suite. |
 
 The fuzzer found a real-world corner case during development: GCC may rewrite `-(x / d)` as
@@ -190,7 +223,10 @@ The full reference is in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 
 ## Roadmap
 
-- [ ] Linear-scan register allocation for locals and arguments (removes most stack traffic)
+- [x] Register allocation for scalar locals, parameters and array pointers
+- [ ] Keep expression temporaries in registers across calls (removes the remaining stack traffic)
+- [ ] Loop-invariant code motion and induction-variable strength reduction for array indexing
+- [ ] Inlining of small leaf functions
 - [ ] Pointers and `char` type
 - [ ] Emit RISC-V compressed (RVC) instructions
 - [ ] RV32 target option
@@ -202,8 +238,9 @@ include/minicc.h     shared AST / token / type definitions
 src/                 lexer, parser, sema, fold, codegen, AST dump, driver
 runtime/runtime.S    program entry and I/O (no libc)
 examples/            showcase programs (also part of the test suite)
+benchmarks/          heavier run-time benchmarks (also checked against GCC)
 tests/               differential test runner, fuzzer, positive and negative tests
-scripts/             mcrun (compile+run), codesize (optimisation benchmark)
+scripts/             mcrun (compile+run), codesize (code-size table), bench (run-time table)
 docs/LANGUAGE.md     language reference
 ```
 
