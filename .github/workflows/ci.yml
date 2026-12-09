@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install RISC-V cross toolchain and QEMU
+        run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user
+      - name: Build (-Wall -Wextra -Wpedantic -Werror)
+        run: make CC=${{ matrix.cc }}
+      - name: Test suite (differential + diagnostics)
+        run: make test
+      - name: Differential fuzzing (500 random programs)
+        run: python3 tests/fuzz.py --count 500 --seed ${{ github.run_number }}
+      - name: Upload fuzz failures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failures-${{ matrix.cc }}
+          path: tests/fuzz_failures/
+          if-no-files-found: ignore
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install RISC-V cross toolchain and QEMU
+        run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user
+      - name: Build with ASan + UBSan and run the suite
+        run: make sanitize

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Compile a MiniC program to RISC-V, link it with the runtime and run it under QEMU.
+#   usage: scripts/mcrun [-k] file.mc        (-k keeps the generated .s next to the binary in out/)
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+RV_CC="${RV_CC:-riscv64-linux-gnu-gcc}"
+QEMU="${QEMU:-qemu-riscv64}"
+keep=0
+if [[ "${1:-}" == "-k" ]]; then keep=1; shift; fi
+src="${1:?usage: mcrun [-k] file.mc}"
+mkdir -p "$ROOT/out"
+base="$ROOT/out/$(basename "${src%.mc}")"
+"$ROOT/minicc" "$src" -o "$base.s"
+"$RV_CC" -march=rv64im -mabi=lp64 -nostdlib -static -o "$base" "$base.s" "$ROOT/runtime/runtime.S"
+set +e
+"$QEMU" "$base"
+status=$?
+set -e
+[[ $keep -eq 1 ]] || rm -f "$base.s"
+exit $status

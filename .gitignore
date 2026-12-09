@@ -1,0 +1,7 @@
+build/
+minicc
+out/
+tests/fuzz_failures/
+__pycache__/
+*.s
+!runtime/*.S
