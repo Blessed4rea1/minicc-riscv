@@ -246,4 +246,4 @@ docs/LANGUAGE.md     language reference
 
 ## License
 
-MIT © Anfal Mohamoud
+MIT © Abdiqafar Mohamoud
