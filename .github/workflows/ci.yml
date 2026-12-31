@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -12,7 +15,7 @@ jobs:
       matrix:
         cc: [gcc, clang]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
       - name: Install RISC-V cross toolchain and QEMU
         run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user
       - name: Build (-Wall -Wextra -Wpedantic -Werror)
@@ -23,7 +26,7 @@ jobs:
         run: python3 tests/fuzz.py --count 500 --seed ${{ github.run_number }}
       - name: Upload fuzz failures
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: fuzz-failures-${{ matrix.cc }}
           path: tests/fuzz_failures/
@@ -32,7 +35,7 @@ jobs:
   sanitizers:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
       - name: Install RISC-V cross toolchain and QEMU
         run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user
       - name: Build with ASan + UBSan and run the suite
